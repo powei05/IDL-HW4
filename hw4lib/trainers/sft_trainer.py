@@ -377,12 +377,28 @@ class SFTTrainer(BaseTrainer):
 
             # Log training and development results for epoch + 1
             # Use the existing trainer logging method here.
+            self._log_metrics(
+                            {"train": train_metrics, "dev": dev_metrics},
+                            step=epoch + 1,
+                        )
 
             self.current_epoch = epoch + 1
 
             if improved:
                 # Save best.pth using the existing checkpoint method
                 self.save_checkpoint("best.pth")
+
+        # Save last.pth and write history.json
+        self.save_checkpoint("last.pth")
+        (self.expt_root / "history.json").write_text(
+            json.dumps(self.training_history, indent=2),
+            encoding="utf-8",
+        )
+            # self.current_epoch = epoch + 1
+
+            # if improved:
+            #     # Save best.pth using the existing checkpoint method
+            #     self.save_checkpoint("best.pth")
 
         # Save last.pth and write history.json
         # Use the existing trainer methods here.
