@@ -266,6 +266,7 @@ class SFTTrainer(BaseTrainer):
         predictions = []
 
         budget = self.config["generation"].get("max_new_tokens", 128)
+        beam_width = self.config["generation"].get("beam_width", 1)
 
         if (
             not isinstance(budget, int)
@@ -273,6 +274,13 @@ class SFTTrainer(BaseTrainer):
             or budget <= 0
         ):
             raise ValueError("max_new_tokens must be a positive integer")
+
+        if (
+            not isinstance(beam_width, int)
+            or isinstance(beam_width, bool)
+            or beam_width <= 0
+        ):
+            raise ValueError("beam_width must be a positive integer")
 
         for record in records:
 
@@ -312,12 +320,20 @@ class SFTTrainer(BaseTrainer):
                 cache_score_fn=cached_score_function
             )
 
-            # Generate response
-            sequences, scores = decoder.generate_greedy(prompt)
+            # beam_width 為 1 時維持 greedy
+            if beam_width == 1:
+                sequences, _ = decoder.generate_greedy(prompt)
+                generated_sequence = sequences[0]
+            else:
+                sequences, _ = decoder.generate_beam(
+                    prompt,
+                    beam_width=beam_width,
+                )
+                generated_sequence = sequences[0, 0]
 
             # Remove tokens after generated EOS
             sequence = decoder.post_process_sequence(
-                sequences[0],
+                generated_sequence,
                 self.tokenizer,
                 start_index=len(prompt_ids)
             )
