@@ -1,8 +1,79 @@
 """Supervised prompt/response examples for HW4P2."""
+import re
+
 import torch
 from torch.utils.data import Dataset
 from torch.nn.utils.rnn import pad_sequence
 from ..utils.webnlg import format_webnlg_prompt
+
+
+_QUOTES = str.maketrans({"‘": "'", "’": "'", "“": '"', "”": '"'})
+_NUMBER = re.compile(
+    r"[+−-]?(?:\d{1,3}(?:,\d{3})+(?:\.\d+)?|\d+(?:[.,]\d+)?|\.\d+)"
+    r"(?:e[+-]?\d+)?\s*%?",
+    re.IGNORECASE,
+)
+_DATE = re.compile(
+    r"\d{4}-\d{2}(?:-\d{2})?(?:t\d{2}:\d{2}(?::\d{2}(?:\.\d+)?)?"
+    r"(?:z|[+-]\d{2}:?\d{2})?)?|\d{1,4}/\d{1,2}/\d{1,4}"
+    r"|\d{1,2}-\d{1,2}-\d{2,4}",
+    re.IGNORECASE,
+)
+_MONTH = (
+    r"jan(?:uary)?|feb(?:ruary)?|mar(?:ch)?|apr(?:il)?|may|jun(?:e)?|jul(?:y)?"
+    r"|aug(?:ust)?|sep(?:t(?:ember)?)?|oct(?:ober)?|nov(?:ember)?|dec(?:ember)?"
+)
+_NAMED_DATE = re.compile(
+    rf"(?:(?:{_MONTH})\.? \d{{1,2}}|\d{{1,2}} (?:{_MONTH})\.?)"
+    r"(?:,? \d{4})?",
+    re.IGNORECASE,
+)
+
+
+def _entity_text(value: str) -> str:
+    text = " ".join(value.translate(_QUOTES).replace("_", " ").split())
+    if len(text) >= 2 and text[0] in "\"'" and text[0] == text[-1]:
+        return text[1:-1].strip()
+    return text
+
+
+def delexicalize_triples(triples: list[str]) -> tuple[list[str], dict[str, str]]:
+    """Replace graph entities in first-appearance order and return their surface forms."""
+    placeholders = {}
+    entities = {}
+    rewritten = []
+    for triple in triples:
+        subject, relation, object_ = (part.strip() for part in triple.split("|"))
+        endpoints = []
+        for value in (subject, object_):
+            text = _entity_text(value)
+            lexical_value = _entity_text(value.partition("^^")[0])
+            if (
+                not text
+                or _NUMBER.fullmatch(lexical_value)
+                or _DATE.fullmatch(lexical_value)
+                or _NAMED_DATE.fullmatch(lexical_value)
+            ):
+                endpoints.append(value)
+                continue
+
+            key = text.casefold()
+            if key not in placeholders:
+                placeholder = f"[ENT{len(entities) + 1}]"
+                placeholders[key] = placeholder
+                entities[placeholder] = text
+            endpoints.append(placeholders[key])
+        rewritten.append(f"{endpoints[0]} | {relation} | {endpoints[1]}")
+    return rewritten, entities
+
+
+def _reference_entity_pattern(names: list[str]) -> re.Pattern[str]:
+    separators = {" ": r"[\s_]+", "'": "['‘’]", '"': '["“”]'}
+    choices = []
+    for name in names:
+        pattern = "".join(separators.get(char, re.escape(char)) for char in name)
+        choices.append(f"({pattern})")
+    return re.compile(r"(?<!\w)(?:" + "|".join(choices) + r")(?!\w)", re.IGNORECASE)
 
 
 class SFTDataset(Dataset):
@@ -26,8 +97,15 @@ class SFTDataset(Dataset):
             refs = record.get("references")
             if not isinstance(refs, list) or not refs or any(not isinstance(r, str) or not r.strip() for r in refs):
                 raise ValueError("Every labeled input needs nonempty references")
-            prompt = tokenizer.encode(format_webnlg_prompt(record["triples"]))
+            triples, entities = delexicalize_triples(record["triples"])
+            prompt = tokenizer.encode(format_webnlg_prompt(triples))
+            ordered = sorted(entities, key=lambda placeholder: len(entities[placeholder]), reverse=True)
+            pattern = None
+            if ordered:
+                pattern = _reference_entity_pattern([entities[placeholder] for placeholder in ordered])
             for response in refs if expand_references else refs[:1]:
+                if pattern is not None:
+                    response = pattern.sub(lambda match: ordered[match.lastindex - 1], response)
                 answer = tokenizer.encode(response)
                 if not prompt or not answer:
                     raise ValueError("Prompt and response must contain tokens")

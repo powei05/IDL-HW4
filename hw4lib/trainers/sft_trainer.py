@@ -10,7 +10,12 @@ from tqdm.auto import tqdm
 
 from .base_trainer import BaseTrainer
 from ..decoding.sequence_generator import SequenceGenerator
-from ..utils.webnlg import format_webnlg_prompt, score_webnlg
+from ..utils.webnlg import (
+    delexicalize_triples,
+    format_webnlg_prompt,
+    restore_entities,
+    score_webnlg,
+)
 
 
 class SFTTrainer(BaseTrainer):
@@ -255,7 +260,7 @@ class SFTTrainer(BaseTrainer):
 
     @torch.inference_mode()
     def generate(self, records):
-        """Generate from the triples alone, using your P1 greedy decoder.
+        """Generate from delexicalized triples and restore graph entities.
 
         Do not append references to prompts. Decode one unpadded prompt at a time.
         Limit total context and stop at generated EOS, excluding prompt text.
@@ -283,11 +288,9 @@ class SFTTrainer(BaseTrainer):
             raise ValueError("beam_width must be a positive integer")
 
         for record in records:
-
-            # Build prompt from RDF triples only
-            prompt_ids = self.tokenizer.encode(
-                format_webnlg_prompt(record["triples"])
-            )
+            triples = record["triples"]
+            delexicalized, entities = delexicalize_triples(triples)
+            prompt_ids = self.tokenizer.encode(format_webnlg_prompt(delexicalized))
 
             if not prompt_ids or len(prompt_ids) >= self.model.max_len:
                 raise ValueError("Invalid prompt length")
@@ -347,7 +350,8 @@ class SFTTrainer(BaseTrainer):
                 skip_special_tokens=True
             )
 
-            predictions.append(prediction)
+            first_subject = triples[0].partition("|")[0]
+            predictions.append(restore_entities(prediction, entities, first_subject=first_subject))
 
         return predictions        
         #raise NotImplementedError("Complete generate")
@@ -404,13 +408,13 @@ class SFTTrainer(BaseTrainer):
                 # Save best.pth using the existing checkpoint method
                 self.save_checkpoint("best.pth")
 
-        # Save last.pth and write history.json
-        self.save_checkpoint("last.pth")
-        (self.expt_root / "history.json").write_text(
-            json.dumps(self.training_history, indent=2),
-            encoding="utf-8",
-        )
-            # self.current_epoch = epoch + 1
+            # Save last.pth and write history.json
+            self.save_checkpoint("last.pth")
+            (self.expt_root / "history.json").write_text(
+                json.dumps(self.training_history, indent=2),
+                encoding="utf-8",
+            )
+                # self.current_epoch = epoch + 1
 
             # if improved:
             #     # Save best.pth using the existing checkpoint method

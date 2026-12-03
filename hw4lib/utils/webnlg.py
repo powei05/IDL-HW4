@@ -1,6 +1,7 @@
 """Provided WebNLG v3.0 English preparation, metrics, and CSV export."""
 import csv
 import json
+import re
 import tarfile
 import urllib.request
 import xml.etree.ElementTree as ET
@@ -27,6 +28,98 @@ def format_webnlg_prompt(triples: list[str]) -> str:
     canonical_graph(triples)
     return ('Write an English description of the following RDF triples.\n'
             'Triples:\n' + '\n'.join(triples) + '\nDescription:')
+
+
+_QUOTES = str.maketrans({"‘": "'", "’": "'", "“": '"', "”": '"'})
+_NUMBER = re.compile(
+    r"[+−-]?(?:\d{1,3}(?:,\d{3})+(?:\.\d+)?|\d+(?:[.,]\d+)?|\.\d+)"
+    r"(?:e[+-]?\d+)?\s*%?",
+    re.IGNORECASE,
+)
+_DATE = re.compile(
+    r"\d{4}-\d{2}(?:-\d{2})?(?:t\d{2}:\d{2}(?::\d{2}(?:\.\d+)?)?"
+    r"(?:z|[+-]\d{2}:?\d{2})?)?|\d{1,4}/\d{1,2}/\d{1,4}"
+    r"|\d{1,2}-\d{1,2}-\d{2,4}",
+    re.IGNORECASE,
+)
+_MONTH = (
+    r"jan(?:uary)?|feb(?:ruary)?|mar(?:ch)?|apr(?:il)?|may|jun(?:e)?|jul(?:y)?"
+    r"|aug(?:ust)?|sep(?:t(?:ember)?)?|oct(?:ober)?|nov(?:ember)?|dec(?:ember)?"
+)
+_NAMED_DATE = re.compile(
+    rf"(?:(?:{_MONTH})\.? \d{{1,2}}|\d{{1,2}} (?:{_MONTH})\.?)"
+    r"(?:,? \d{4})?",
+    re.IGNORECASE,
+)
+_PLACEHOLDER = re.compile(r"\[\s*ENT\s*([0-9]+)\s*\]", re.IGNORECASE)
+
+
+def _entity_text(value: str) -> str:
+    text = " ".join(value.translate(_QUOTES).replace("_", " ").split())
+    if len(text) >= 2 and text[0] in "\"'" and text[0] == text[-1]:
+        return text[1:-1].strip()
+    return text
+
+
+def delexicalize_triples(triples: list[str]) -> tuple[list[str], dict[str, str]]:
+    """Replace graph entities in first-appearance order and return their surface forms."""
+    canonical_graph(triples)
+    placeholders = {}
+    entities = {}
+    rewritten = []
+    for triple in triples:
+        subject, relation, object_ = (part.strip() for part in triple.split("|"))
+        endpoints = []
+        for value in (subject, object_):
+            text = _entity_text(value)
+            lexical_value = _entity_text(value.partition("^^")[0])
+            if (
+                not text
+                or _NUMBER.fullmatch(lexical_value)
+                or _DATE.fullmatch(lexical_value)
+                or _NAMED_DATE.fullmatch(lexical_value)
+            ):
+                endpoints.append(value)
+                continue
+
+            key = text.casefold()
+            if key not in placeholders:
+                placeholder = f"[ENT{len(entities) + 1}]"
+                placeholders[key] = placeholder
+                entities[placeholder] = text
+            endpoints.append(placeholders[key])
+        rewritten.append(f"{endpoints[0]} | {relation} | {endpoints[1]}")
+    return rewritten, entities
+
+
+def delexicalize_references(references: list[str], entities: dict[str, str]) -> list[str]:
+    """Replace complete entity mentions using the graph's placeholder mapping."""
+    if not entities:
+        return references
+
+    separators = {" ": r"[\s_]+", "'": "['‘’]", '"': '["“”]'}
+    ordered = sorted(entities, key=lambda placeholder: len(entities[placeholder]), reverse=True)
+    choices = []
+    for placeholder in ordered:
+        name = entities[placeholder]
+        pattern = "".join(separators.get(char, re.escape(char)) for char in name)
+        choices.append(f"({pattern})")
+    pattern = re.compile(r"(?<!\w)(?:" + "|".join(choices) + r")(?!\w)", re.IGNORECASE)
+    return [pattern.sub(lambda match: ordered[match.lastindex - 1], ref) for ref in references]
+
+
+def restore_entities(prediction: str, entities: dict[str, str], *, first_subject: str) -> str:
+    """Restore graph entities and use the first graph value for out-of-range IDs."""
+    fallback = next(iter(entities.values()), first_subject.strip())
+
+    def replace(match: re.Match[str]) -> str:
+        number = match.group(1).lstrip("0")
+        return entities.get(f"[ENT{number}]", fallback)
+
+    restored = _PLACEHOLDER.sub(replace, prediction)
+    if _PLACEHOLDER.search(restored):
+        raise ValueError("Unresolved entity placeholder in WebNLG prediction")
+    return restored
 
 
 def _read_archive(path: Path, split: str) -> dict:
